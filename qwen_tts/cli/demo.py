@@ -19,6 +19,7 @@ A gradio demo for Qwen3 TTS models.
 
 import argparse
 import os
+import re
 import tempfile
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,6 +29,135 @@ import numpy as np
 import torch
 
 from .. import Qwen3TTSModel, VoiceClonePromptItem
+
+
+def _split_with_delimiters(text: str, pattern: str) -> List[str]:
+    """Split text by pattern while keeping delimiters attached to preceding text."""
+    parts = re.split(f"({pattern})", text)
+    # Combine each text part with its following delimiter
+    pieces = []
+    for i in range(0, len(parts), 2):
+        text_part = parts[i] if i < len(parts) else ""
+        delimiter = parts[i + 1] if i + 1 < len(parts) else ""
+        combined = f"{text_part}{delimiter}".strip()
+        if combined:
+            pieces.append(combined)
+    return pieces
+
+
+def _split_by_pauses(text: str) -> List[str]:
+    """Split text by pause punctuation (comma, etc.) while keeping delimiters."""
+    return _split_with_delimiters(text, r"[，,、]")
+
+
+def _hard_split_text(text: str, max_chars: int) -> List[str]:
+    """Hard split text into chunks of max_chars length."""
+    return [text[i:i + max_chars].strip() 
+            for i in range(0, len(text), max_chars) 
+            if text[i:i + max_chars].strip()]
+
+
+def _pack_segments(pieces: List[str], max_chars: int) -> List[str]:
+    """Pack pieces into segments up to max_chars length."""
+    segments = []
+    current_segment = ""
+    
+    for piece in pieces:
+        if not piece:
+            continue
+            
+        # If piece is too long, hard split it
+        if len(piece) > max_chars:
+            # Flush current segment first
+            if current_segment:
+                segments.append(current_segment)
+                current_segment = ""
+            
+            # Try to split by pauses first
+            subpieces = _split_by_pauses(piece)
+            if any(len(sp) > max_chars for sp in subpieces):
+                # If any subpiece is still too long, hard split the whole piece
+                segments.extend(_hard_split_text(piece, max_chars))
+            else:
+                # Pack subpieces normally
+                for subpiece in subpieces:
+                    if not subpiece:
+                        continue
+                    if not current_segment:
+                        current_segment = subpiece
+                    elif len(current_segment) + 1 + len(subpiece) <= max_chars:
+                        current_segment = f"{current_segment} {subpiece}".strip()
+                    else:
+                        segments.append(current_segment)
+                        current_segment = subpiece
+        else:
+            # Normal piece, try to add to current segment
+            if not current_segment:
+                current_segment = piece
+            elif len(current_segment) + 1 + len(piece) <= max_chars:
+                current_segment = f"{current_segment} {piece}".strip()
+            else:
+                segments.append(current_segment)
+                current_segment = piece
+    
+    # Add the last segment if it exists
+    if current_segment:
+        segments.append(current_segment)
+    
+    return segments
+
+
+def _segment_text(text: str, max_chars: int) -> List[str]:
+    """Split long text into smaller segments.
+
+    Strategy (simple & robust):
+      1) Split by common sentence-ending punctuations (keeping the delimiter).
+      2) Pack pieces into segments up to `max_chars`.
+      3) Hard-split any oversized piece.
+
+    Args:
+        text: Input text.
+        max_chars: Maximum characters per segment. If <= 0, no segmentation.
+
+    Returns:
+        List of non-empty, stripped segments.
+    """
+    t = (text or "").strip()
+    if not t:
+        return []
+    
+    if max_chars is None or int(max_chars) <= 0 or len(t) <= int(max_chars):
+        return [t]
+    
+    max_chars = int(max_chars)
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    
+    # Split by sentence-ending punctuation
+    pieces = _split_with_delimiters(t, r"[。！？!?；;:\.\n]")
+    
+    # Pack pieces into segments
+    return _pack_segments(pieces, max_chars)
+
+
+def _concat_wavs(wavs: List[np.ndarray], sr: int, gap_ms: int = 120) -> np.ndarray:
+    if not wavs:
+        return np.zeros((0,), dtype=np.float32)
+    if len(wavs) == 1:
+        return np.asarray(wavs[0], dtype=np.float32)
+
+    gap_ms = int(gap_ms or 0)
+    gap_len = int(max(0, gap_ms) * int(sr) / 1000)
+    gap = np.zeros((gap_len,), dtype=np.float32) if gap_len > 0 else None
+
+    out: List[np.ndarray] = []
+    for i, w in enumerate(wavs):
+        w = np.asarray(w, dtype=np.float32)
+        if w.ndim > 1:
+            w = np.mean(w, axis=-1).astype(np.float32)
+        out.append(w)
+        if gap is not None and i != len(wavs) - 1:
+            out.append(gap)
+    return np.concatenate(out, axis=0)
 
 
 def _title_case_display(s: str) -> str:
@@ -251,8 +381,24 @@ def _detect_model_kind(ckpt: str, tts: Qwen3TTSModel) -> str:
         raise ValueError(f"Unknown Qwen-TTS model type: {mt}")
 
 
-def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]) -> gr.Blocks:
+def build_demo(
+    tts: Qwen3TTSModel,
+    ckpt: str,
+    gen_kwargs_default: Dict[str, Any],
+) -> gr.Blocks:
     model_kind = _detect_model_kind(ckpt, tts)
+
+    def _segments_from_ui(text: str, enabled: bool, max_chars: Any) -> List[str]:
+        t = (text or "").strip()
+        if not t:
+            return []
+        if not bool(enabled):
+            return [t]
+        try:
+            mc = int(max_chars)
+        except Exception:
+            mc = 300
+        return _segment_text(t, max_chars=mc)
 
     supported_langs_raw = None
     if callable(getattr(tts.model, "get_supported_languages", None)):
@@ -292,6 +438,10 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                         placeholder="Enter text to synthesize (输入要合成的文本).",
                     )
                     with gr.Row():
+                        seg_enable = gr.Checkbox(label="Segment long text (长文本分段)", value=True)
+                        seg_max_chars = gr.Number(label="Max chars per segment (每段最大字符)", value=200, precision=0)
+                        seg_gap_ms = gr.Number(label="Gap ms (段间静音ms)", value=100, precision=0)
+                    with gr.Row():
                         lang_in = gr.Dropdown(
                             label="Language (语种)",
                             choices=lang_choices_disp,
@@ -314,7 +464,7 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                     audio_out = gr.Audio(label="Output Audio (合成结果)", type="numpy")
                     err = gr.Textbox(label="Status (状态)", lines=2)
 
-            def run_instruct(text: str, lang_disp: str, spk_disp: str, instruct: str):
+            def run_instruct(text: str, seg_enabled: bool, seg_maxc: Any, seg_gap: Any, lang_disp: str, spk_disp: str, instruct: str):
                 try:
                     if not text or not text.strip():
                         return None, "Text is required (必须填写文本)."
@@ -323,18 +473,40 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                     language = lang_map.get(lang_disp, "Auto")
                     speaker = spk_map.get(spk_disp, spk_disp)
                     kwargs = _gen_common_kwargs()
-                    wavs, sr = tts.generate_custom_voice(
-                        text=text.strip(),
-                        language=language,
-                        speaker=speaker,
-                        instruct=(instruct or "").strip() or None,
-                        **kwargs,
-                    )
-                    return _wav_to_gradio_audio(wavs[0], sr), "Finished. (生成完成)"
+
+                    segs = _segments_from_ui(text, enabled=seg_enabled, max_chars=seg_maxc)
+                    if not segs:
+                        return None, "Text is required (必须填写文本)."
+
+                    try:
+                        gap_ms = int(seg_gap)
+                    except Exception:
+                        gap_ms = 120
+
+                    seg_wavs: List[np.ndarray] = []
+                    sr_out: Optional[int] = None
+                    for i, seg in enumerate(segs):
+                        print(f"[qwen-tts-demo] segment {i + 1}/{len(segs)}: {seg}", flush=True)
+                        wavs, sr = tts.generate_custom_voice(
+                            text=seg,
+                            language=language,
+                            speaker=speaker,
+                            instruct=(instruct or "").strip() or None,
+                            **kwargs,
+                        )
+                        if sr_out is None:
+                            sr_out = int(sr)
+                        elif int(sr) != int(sr_out):
+                            raise RuntimeError(f"Inconsistent sample rate across segments: {sr_out} vs {sr}")
+                        seg_wavs.append(wavs[0])
+
+                    wav = _concat_wavs(seg_wavs, sr=int(sr_out), gap_ms=gap_ms)
+                    msg = "Finished. (生成完成)" if len(segs) == 1 else f"Finished. (生成完成，分段 {len(segs)} 段)"
+                    return _wav_to_gradio_audio(wav, int(sr_out)), msg
                 except Exception as e:
                     return None, f"{type(e).__name__}: {e}"
 
-            btn.click(run_instruct, inputs=[text_in, lang_in, spk_in, instruct_in], outputs=[audio_out, err])
+            btn.click(run_instruct, inputs=[text_in, seg_enable, seg_max_chars, seg_gap_ms, lang_in, spk_in, instruct_in], outputs=[audio_out, err])
 
         elif model_kind == "voice_design":
             with gr.Row():
@@ -344,6 +516,10 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                         lines=4,
                         value="It's in the top drawer... wait, it's empty? No way, that's impossible! I'm sure I put it there!"
                     )
+                    with gr.Row():
+                        seg_enable = gr.Checkbox(label="Segment long text (长文本分段)", value=True)
+                        seg_max_chars = gr.Number(label="Max chars per segment (每段最大字符)", value=200, precision=0)
+                        seg_gap_ms = gr.Number(label="Gap ms (段间静音ms)", value=100, precision=0)
                     with gr.Row():
                         lang_in = gr.Dropdown(
                             label="Language (语种)",
@@ -361,7 +537,7 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                     audio_out = gr.Audio(label="Output Audio (合成结果)", type="numpy")
                     err = gr.Textbox(label="Status (状态)", lines=2)
 
-            def run_voice_design(text: str, lang_disp: str, design: str):
+            def run_voice_design(text: str, seg_enabled: bool, seg_maxc: Any, seg_gap: Any, lang_disp: str, design: str):
                 try:
                     if not text or not text.strip():
                         return None, "Text is required (必须填写文本)."
@@ -369,17 +545,39 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                         return None, "Voice design instruction is required (必须填写音色描述)."
                     language = lang_map.get(lang_disp, "Auto")
                     kwargs = _gen_common_kwargs()
-                    wavs, sr = tts.generate_voice_design(
-                        text=text.strip(),
-                        language=language,
-                        instruct=design.strip(),
-                        **kwargs,
-                    )
-                    return _wav_to_gradio_audio(wavs[0], sr), "Finished. (生成完成)"
+
+                    segs = _segments_from_ui(text, enabled=seg_enabled, max_chars=seg_maxc)
+                    if not segs:
+                        return None, "Text is required (必须填写文本)."
+
+                    try:
+                        gap_ms = int(seg_gap)
+                    except Exception:
+                        gap_ms = 120
+
+                    seg_wavs: List[np.ndarray] = []
+                    sr_out: Optional[int] = None
+                    for i, seg in enumerate(segs):
+                        print(f"[qwen-tts-demo] segment {i + 1}/{len(segs)}: {seg}", flush=True)
+                        wavs, sr = tts.generate_voice_design(
+                            text=seg,
+                            language=language,
+                            instruct=design.strip(),
+                            **kwargs,
+                        )
+                        if sr_out is None:
+                            sr_out = int(sr)
+                        elif int(sr) != int(sr_out):
+                            raise RuntimeError(f"Inconsistent sample rate across segments: {sr_out} vs {sr}")
+                        seg_wavs.append(wavs[0])
+
+                    wav = _concat_wavs(seg_wavs, sr=int(sr_out), gap_ms=gap_ms)
+                    msg = "Finished. (生成完成)" if len(segs) == 1 else f"Finished. (生成完成，分段 {len(segs)} 段)"
+                    return _wav_to_gradio_audio(wav, int(sr_out)), msg
                 except Exception as e:
                     return None, f"{type(e).__name__}: {e}"
 
-            btn.click(run_voice_design, inputs=[text_in, lang_in, design_in], outputs=[audio_out, err])
+            btn.click(run_voice_design, inputs=[text_in, seg_enable, seg_max_chars, seg_gap_ms, lang_in, design_in], outputs=[audio_out, err])
 
         else:  # voice_clone for base
             with gr.Tabs():
@@ -405,6 +603,10 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                                 lines=4,
                                 placeholder="Enter text to synthesize (输入要合成的文本).",
                             )
+                            with gr.Row():
+                                seg_enable = gr.Checkbox(label="Segment long text (长文本分段)", value=True)
+                                seg_max_chars = gr.Number(label="Max chars per segment (每段最大字符)", value=200, precision=0)
+                                seg_gap_ms = gr.Number(label="Gap ms (段间静音ms)", value=100, precision=0)
                             lang_in = gr.Dropdown(
                                 label="Language (语种)",
                                 choices=lang_choices_disp,
@@ -417,7 +619,7 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                             audio_out = gr.Audio(label="Output Audio (合成结果)", type="numpy")
                             err = gr.Textbox(label="Status (状态)", lines=2)
 
-                    def run_voice_clone(ref_aud, ref_txt: str, use_xvec: bool, text: str, lang_disp: str):
+                    def run_voice_clone(ref_aud, ref_txt: str, use_xvec: bool, text: str, seg_enabled: bool, seg_maxc: Any, seg_gap: Any, lang_disp: str):
                         try:
                             if not text or not text.strip():
                                 return None, "Target text is required (必须填写待合成文本)."
@@ -431,21 +633,48 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                                 )
                             language = lang_map.get(lang_disp, "Auto")
                             kwargs = _gen_common_kwargs()
-                            wavs, sr = tts.generate_voice_clone(
-                                text=text.strip(),
-                                language=language,
+
+                            segs = _segments_from_ui(text, enabled=seg_enabled, max_chars=seg_maxc)
+                            if not segs:
+                                return None, "Target text is required (必须填写待合成文本)."
+
+                            try:
+                                gap_ms = int(seg_gap)
+                            except Exception:
+                                gap_ms = 120
+
+                            # Build voice prompt once and reuse across all segments.
+                            items = tts.create_voice_clone_prompt(
                                 ref_audio=at,
                                 ref_text=(ref_txt.strip() if ref_txt else None),
                                 x_vector_only_mode=bool(use_xvec),
-                                **kwargs,
                             )
-                            return _wav_to_gradio_audio(wavs[0], sr), "Finished. (生成完成)"
+
+                            seg_wavs: List[np.ndarray] = []
+                            sr_out: Optional[int] = None
+                            for i, seg in enumerate(segs):
+                                print(f"[qwen-tts-demo] segment {i + 1}/{len(segs)}: {seg}", flush=True)
+                                wavs, sr = tts.generate_voice_clone(
+                                    text=seg,
+                                    language=language,
+                                    voice_clone_prompt=items,
+                                    **kwargs,
+                                )
+                                if sr_out is None:
+                                    sr_out = int(sr)
+                                elif int(sr) != int(sr_out):
+                                    raise RuntimeError(f"Inconsistent sample rate across segments: {sr_out} vs {sr}")
+                                seg_wavs.append(wavs[0])
+
+                            wav = _concat_wavs(seg_wavs, sr=int(sr_out), gap_ms=gap_ms)
+                            msg = "Finished. (生成完成)" if len(segs) == 1 else f"Finished. (生成完成，分段 {len(segs)} 段)"
+                            return _wav_to_gradio_audio(wav, int(sr_out)), msg
                         except Exception as e:
                             return None, f"{type(e).__name__}: {e}"
 
                     btn.click(
                         run_voice_clone,
-                        inputs=[ref_audio, ref_text, xvec_only, text_in, lang_in],
+                        inputs=[ref_audio, ref_text, xvec_only, text_in, seg_enable, seg_max_chars, seg_gap_ms, lang_in],
                         outputs=[audio_out, err],
                     )
 
@@ -486,6 +715,10 @@ Upload a previously saved voice file, then synthesize new text.
                                 lines=4,
                                 placeholder="Enter text to synthesize (输入要合成的文本).",
                             )
+                            with gr.Row():
+                                seg_enable2 = gr.Checkbox(label="Segment long text (长文本分段)", value=True)
+                                seg_max_chars2 = gr.Number(label="Max chars per segment (每段最大字符)", value=200, precision=0)
+                                seg_gap_ms2 = gr.Number(label="Gap ms (段间静音ms)", value=100, precision=0)
                             lang_in2 = gr.Dropdown(
                                 label="Language (语种)",
                                 choices=lang_choices_disp,
@@ -523,7 +756,7 @@ Upload a previously saved voice file, then synthesize new text.
                         except Exception as e:
                             return None, f"{type(e).__name__}: {e}"
 
-                    def load_prompt_and_gen(file_obj, text: str, lang_disp: str):
+                    def load_prompt_and_gen(file_obj, text: str, seg_enabled: bool, seg_maxc: Any, seg_gap: Any, lang_disp: str):
                         try:
                             if file_obj is None:
                                 return None, "Voice file is required (必须上传音色文件)."
@@ -564,13 +797,35 @@ Upload a previously saved voice file, then synthesize new text.
 
                             language = lang_map.get(lang_disp, "Auto")
                             kwargs = _gen_common_kwargs()
-                            wavs, sr = tts.generate_voice_clone(
-                                text=text.strip(),
-                                language=language,
-                                voice_clone_prompt=items,
-                                **kwargs,
-                            )
-                            return _wav_to_gradio_audio(wavs[0], sr), "Finished. (生成完成)"
+
+                            segs = _segments_from_ui(text, enabled=seg_enabled, max_chars=seg_maxc)
+                            if not segs:
+                                return None, "Target text is required (必须填写待合成文本)."
+
+                            try:
+                                gap_ms = int(seg_gap)
+                            except Exception:
+                                gap_ms = 120
+
+                            seg_wavs: List[np.ndarray] = []
+                            sr_out: Optional[int] = None
+                            for i, seg in enumerate(segs):
+                                print(f"[qwen-tts-demo] segment {i + 1}/{len(segs)}: {seg}", flush=True)
+                                wavs, sr = tts.generate_voice_clone(
+                                    text=seg,
+                                    language=language,
+                                    voice_clone_prompt=items,
+                                    **kwargs,
+                                )
+                                if sr_out is None:
+                                    sr_out = int(sr)
+                                elif int(sr) != int(sr_out):
+                                    raise RuntimeError(f"Inconsistent sample rate across segments: {sr_out} vs {sr}")
+                                seg_wavs.append(wavs[0])
+
+                            wav = _concat_wavs(seg_wavs, sr=int(sr_out), gap_ms=gap_ms)
+                            msg = "Finished. (生成完成)" if len(segs) == 1 else f"Finished. (生成完成，分段 {len(segs)} 段)"
+                            return _wav_to_gradio_audio(wav, int(sr_out)), msg
                         except Exception as e:
                             return None, (
                                 f"Failed to read or use voice file. Check file format/content.\n"
@@ -579,7 +834,7 @@ Upload a previously saved voice file, then synthesize new text.
                             )
 
                     save_btn.click(save_prompt, inputs=[ref_audio_s, ref_text_s, xvec_only_s], outputs=[prompt_file_out, err2])
-                    gen_btn2.click(load_prompt_and_gen, inputs=[prompt_file_in, text_in2, lang_in2], outputs=[audio_out2, err2])
+                    gen_btn2.click(load_prompt_and_gen, inputs=[prompt_file_in, text_in2, seg_enable2, seg_max_chars2, seg_gap_ms2, lang_in2], outputs=[audio_out2, err2])
 
         gr.Markdown(
             """

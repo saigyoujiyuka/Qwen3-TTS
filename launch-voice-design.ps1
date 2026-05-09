@@ -1,0 +1,1 @@
+qwen-tts-demo Qwen\Qwen3-TTS-12Hz-1.7B-VoiceDesign --ip 0.0.0.0 --port 8000 --no-flash-attn
